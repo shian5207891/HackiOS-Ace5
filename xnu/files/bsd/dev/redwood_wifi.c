@@ -4293,9 +4293,10 @@ redwood_wifi_init(void)
 			thread_t probe_thread;
 
 			pcie_probe_step = pstep;
+			PE_parse_boot_argn("wifi_pcie_delay", &pcie_probe_delay, sizeof(pcie_probe_delay));
 			if (kernel_thread_start(redwood_pcie_thread, NULL, &probe_thread) == KERN_SUCCESS) {
 				thread_deallocate(probe_thread);
-				printf("wifi: PCIe probe scheduled 30 s after start (step %u)\n", pstep);
+				printf("wifi: PCIe probe scheduled %u s after start (step %u)\n", pcie_probe_delay, pstep);
 			} else {
 				printf("wifi: PCIe probe: no thread\n");
 			}
@@ -4544,11 +4545,20 @@ static const struct { uint32_t halt, vote, bit; uint32_t hwcg; const char *name;
  * no log at all. From here the system is up first, the log has been written, and the last line says
  * which write did it. It was twenty seconds; thirty is the number asked for, and the margin is the
  * point -- SpringBoard is still drawing its first frames at twenty, and a hang then leaves a screen
- * that never finishes coming up with the log cut off in the middle of a frame. */
+ * that never finishes coming up with the log cut off in the middle of a frame.
+ *
+ * wifi_pcie_delay=N moves it: with the 2.6 GB system image absent (NOSYS=1, the small root only) the
+ * kernel dies in launchd's exec before thirty seconds are up, so the probe never ran at all -- the
+ * 12-11 run's log ends there. N of a few seconds runs it during early boot instead, which is what a
+ * bring-up probe of GCC/PHY/RPMh needs; the console text the loader keeps is what a hang leaves. */
+static uint32_t pcie_probe_delay = 30;
+
 static void
 redwood_pcie_thread(void *parameter, __unused wait_result_t result)
 {
-	delay_for_interval(30, NSEC_PER_SEC);
+	if (pcie_probe_delay != 0) {
+		delay_for_interval(pcie_probe_delay, NSEC_PER_SEC);
+	}
 	redwood_pcie_probe(pcie_probe_step);
 }
 
