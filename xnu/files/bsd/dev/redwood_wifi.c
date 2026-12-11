@@ -4294,6 +4294,18 @@ redwood_wifi_init(void)
 
 			pcie_probe_step = pstep;
 			PE_parse_boot_argn("wifi_pcie_delay", &pcie_probe_delay, sizeof(pcie_probe_delay));
+			/*
+			 * wifi_pcie_delay=0 runs the probe HERE, not in the thread: bsd_init calls this
+			 * (redwood_input.c) a few instructions before it execs /sbin/launchd, and with the
+			 * 2.6 GB system image absent that exec fails and panics the machine on the spot --
+			 * a thread, even one that does not wait, never gets to run. A session on the small
+			 * root therefore needs the probe on this side of the panic.
+			 */
+			if (pcie_probe_delay == 0) {
+				printf("wifi: PCIe probe running now (wifi_pcie_delay=0), before the system's start\n");
+				redwood_pcie_probe(pstep);
+				return;
+			}
 			if (kernel_thread_start(redwood_pcie_thread, NULL, &probe_thread) == KERN_SUCCESS) {
 				thread_deallocate(probe_thread);
 				printf("wifi: PCIe probe scheduled %u s after start (step %u)\n", pcie_probe_delay, pstep);
