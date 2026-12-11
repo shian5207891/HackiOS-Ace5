@@ -911,22 +911,22 @@ cmd_db_there(void)
 	return cmd_db->magic[0] == 0xdb && cmd_db->magic[1] == 0x30 && cmd_db->magic[2] == 0x03 && cmd_db->magic[3] == 0x0c;
 }
 
-/* The resource of that name, or (name NULL) the one an address belongs to: the nearest at or below it. */
+/* The resource of that name in ONE database, or (name NULL) the one an address belongs to: the
+ * nearest at or below it. Separate from rpmh_resource() because the Ace 5's probe maps this phone's
+ * own table (0x81c60000) while the POCO's steps map theirs (0x80860000): two boards, two addresses,
+ * and neither one may overwrite the other's mapping. */
 static const struct cmd_db_entry *
-rpmh_resource(const char *name, uint32_t address)
+cmd_db_find(const struct cmd_db_header *db, const char *name, uint32_t address)
 {
 	const struct cmd_db_entry *best = NULL;
 	char id[8] = { 0 };
 
-	if (!cmd_db_there()) {
-		return NULL;
-	}
 	if (name != NULL) {
 		strlcpy(id, name, sizeof(id));
 	}
 	for (unsigned s = 0; s < 8; s++) {
-		const struct cmd_db_slave *slave = &cmd_db->slave[s];
-		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(cmd_db->data + slave->header_offset);
+		const struct cmd_db_slave *slave = &db->slave[s];
+		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
 
 		if (slave->id == 0 || slave->count > 512) {
 			continue;
@@ -943,6 +943,16 @@ rpmh_resource(const char *name, uint32_t address)
 		}
 	}
 	return best;
+}
+
+/* The same, through the POCO's table (the steps below). */
+static const struct cmd_db_entry *
+rpmh_resource(const char *name, uint32_t address)
+{
+	if (!cmd_db_there()) {
+		return NULL;
+	}
+	return cmd_db_find(cmd_db, name, address);
 }
 
 static void
@@ -4455,6 +4465,10 @@ redwood_wifi_init(void)
  *
  *   1  GCC: read the two GDSCRs, then clear each rail's software-collapse bit (31)
  *   2  the clock branches and their vote registers
+ *  2b  what powers the radio: the seven RPMh supplies, read through this phone's own cmd-db
+ *      (0x81c60000) and sequencer (rsc@17a00000 drv@2 = 0x17a20000), and the votes already in it
+ *  2c  the same seven, voted (wifi_pcie_pwr=1): voltage in mV at +0x0, enable at +0x4; only a TCS
+ *      with nothing enabled in it is used, and nothing at all is written if one is not found
  *   3  the four resets (PCIe0, its PHY, the PHY's common block and its COM)
  *   4  WLAN_EN (TLMM GPIO 16) high, then map PARF, PHY, ELBI and DBI and read each
  *   5  PERST (GPIO 94) low, hold, release; the PHY's 115-write sequence from the board's device tree
@@ -4538,82 +4552,368 @@ redwood_pcie_thread(void *parameter, __unused wait_result_t result)
 	redwood_pcie_probe(pcie_probe_step);
 }
 
-/* ---- step 2b: what powers the radio ------------------------------------------------------------ */
+/* ---- step 2b: what powers the radio, and step 2c: voting for it -------------------------------- */
 
 /*
  * qcom,cnss-kiwi names SEVEN supplies, and every one is an RPMh regulator -- a rail the
  * application processor has to VOTE for through the sequencer before it has any voltage at all.
- * They were read out of the phone's own device tree: the property, the qcom,resource-name of the
- * regulator node it points at (which is the id in RPMh's cmd-db), and that node's qcom,init-voltage.
+ * They were read out of the phone's own device tree: the supply property, the qcom,resource-name
+ * of the regulator NODE it points at (the id in RPMh's cmd-db), and the number the radio's own
+ * driver asks for, qcom,vdd-<x>-config's first cell (min = max = the only value it ever asks for):
  *
- *   vdd-wlan       smpi4    852 mV     pm_v8_s4       the module's own core
- *   vdd-wlan-aon   smpc2    852 mV     pm_v6c_s2      the always-on part
- *   vdd-wlan-dig   smpc3    976 mV     pm_v6c_s3      the digital part
- *   vdd-wlan-rfa1  smpc6   1856 mV     pm_v6c_s6      the power amplifier, 1
- *   vdd-wlan-rfa2  smpc1   1256 mV     pm_v6c_s1      the power amplifier, 2
- *   vdd-wlan-io    ldob15 1800 mV     pm_humu_l15    its IO
- *   vdd-wlan-io12  ldoc3  1200 mV     pm_v6c_l3      its IO, 1.2 V
+ *   vdd-wlan       smpi4    940 mV     pm_v8_s4       the module's own core
+ *   vdd-wlan-aon   smpc2    976 mV     pm_v6c_s2      the always-on part
+ *   vdd-wlan-dig   smpc3    916 mV     pm_v6c_s3      the digital part
+ *   vdd-wlan-rfa1  smpc6   1864 mV     pm_v6c_s6      the power amplifier, 1
+ *   vdd-wlan-rfa2  smpc1   1316 mV     pm_v6c_s1      the power amplifier, 2
+ *   vdd-wlan-io    ldob15  1800 mV     pm_humu_l15    its IO
+ *   vdd-wlan-io12  ldoc3   1200 mV     pm_v6c_l3      its IO, 1.2 V
+ *
+ * The volts are the config's, not the regulator node's qcom,init-voltage: those are the boot
+ * chain's defaults for other consumers (852 mV for both vdd-wlan and its aon rail, 1256 mV for
+ * rfa2) and they are NOT what cnss asks for. The config is what Android's driver actually votes.
  *
  * This was the thing the first five steps of the PCIe bring-up never did: the link sat at LTSSM 0
- * (Detect) with everything else in order, because nothing had turned the module on. Note that an
- * UNPOWERED chip clamps its own PERST# input low through its ESD diodes, which is why the pad read
- * back 0 even with the pin driving high -- that reading was not the bug it looked like.
+ * (Detect) with everything else in order, because nothing had turned the module on. An UNPOWERED
+ * chip also clamps its own PERST# input low through its ESD diodes, which is why the pad read back
+ * 0 even with the pin driving high -- that reading was not the bug it looked like.
  *
- * Reading only, here: the addresses RPMh uses for them and whatever the sequencer's slots already
- * hold (the boot loader's votes are visible in them). The votes themselves are the next step.
+ * TWO ADDRESSES WERE THE OTHER BUG OF THE 11-28 RUN. This file's older steps are the POCO's, and
+ * they map the POCO's cmd-db (0x80860000) and its sequencer (0x18220000). This phone's own device
+ * tree has them elsewhere, and the Ace 5 probe must use ITS numbers or it reads nothing:
+ *
+ *   cmd-db      dt reserved-memory/aop_cmd_db_region@81c60000   0x20000
+ *   sequencer   dt rsc@17a00000, drv@2 (the AP's own set)       0x17a20000      (+0x20000, not the
+ *               node's 0x17a00000: that is drv-0's, a different set of TCSs entirely)
+ *   tcs-offset  dt rsc@17a00000/drv@2: qcom,tcs-offset 0xd00, eight TCSs of 672 bytes
+ *
+ * And the layout of those TCSs depends on the sequencer's version: mainline's rpmh-rsc reads
+ * RSC_DRV_ID (+0x000), and for major >= 3 the command stride is 24 bytes and the per-TCS
+ * registers move (control 0x24, status 0x28, enabled 0x2c, commands 0x34/0x38/0x3c/0x40) instead
+ * of 20 bytes and 0x14/0x18/0x1c/0x30/0x34/0x38/0x3c. Reading the wrong layout's offsets turns a
+ * vote into writes to whatever else lives there, so the version is read first and both are here.
+ *
+ * Step 2b only reads: the addresses RPMh uses for the rails and whatever the sequencer's slots
+ * already hold. Step 2c (wifi_pcie_pwr=1) votes: per rail its voltage (RPMh's VRM register takes
+ * MILLIVOLTS, see rpmh_regulator_vrm_set_voltage_sel: "set with voltage in millivolts") at +0x0,
+ * then its enable at +0x4. Two batches, voltages then enables, so the enable never comes before a
+ * voltage it needs. Only a TCS with no command enabled is used, and never one whose slots hold
+ * something enabled (a live vote of the boot chain's): if there is no such TCS, nothing is written
+ * at all.
+ *
+ * The votes are ACTIVE_ONLY, as the regulator framework's are: they hold while the AP is awake and
+ * are not in the sleep set. That is enough for a probe that runs thirty seconds after start, and
+ * a sleep-set vote is part of the driver that stays.
  */
 static const struct {
 	const char *supply;
 	const char *resource;
-	uint32_t microvolt;
+	uint32_t millivolt;
 } wifi_rails[] = {
-	{ "vdd-wlan",      "smpi4",  852000 },
-	{ "vdd-wlan-aon",  "smpc2",  852000 },
-	{ "vdd-wlan-dig",  "smpc3",  976000 },
-	{ "vdd-wlan-rfa1", "smpc6", 1856000 },
-	{ "vdd-wlan-rfa2", "smpc1", 1256000 },
-	{ "vdd-wlan-io",   "ldob15", 1800000 },
-	{ "vdd-wlan-io12", "ldoc3",  1200000 },
+	{ "vdd-wlan",      "smpi4",   940 },
+	{ "vdd-wlan-aon",  "smpc2",   976 },
+	{ "vdd-wlan-dig",  "smpc3",   916 },
+	{ "vdd-wlan-rfa1", "smpc6",  1864 },
+	{ "vdd-wlan-rfa2", "smpc1",  1316 },
+	{ "vdd-wlan-io",   "ldob15", 1800 },
+	{ "vdd-wlan-io12", "ldoc3",  1200 },
 };
+#define WIFI_RAILS (sizeof(wifi_rails) / sizeof(wifi_rails[0]))
+
+#define PCIE_CMD_DB_PHYS        0x81c60000UL
+#define PCIE_CMD_DB_SIZE        0x20000UL
+#define PCIE_RSC_PHYS           0x17a20000UL
+#define PCIE_RSC_SIZE           0x10000UL
+
+static const struct cmd_db_header *pcie_db;
+static vm_offset_t pcie_rsc;
+
+/* This phone's cmd-db, mapped once. NULL: not there (the caller says so and writes nothing). */
+static const struct cmd_db_header *
+pcie_cmd_db(void)
+{
+	static bool tried;
+	uint32_t phys = PCIE_CMD_DB_PHYS;
+
+	if (!tried) {
+		tried = true;
+		PE_parse_boot_argn("wifi_pcie_cmddb", &phys, sizeof(phys));
+		pcie_db = (const struct cmd_db_header *)ml_io_map_wcomb(phys, PCIE_CMD_DB_SIZE);        /* memory, not registers */
+		if (pcie_db == NULL) {
+			printf("wifi: PCIe: the cmd-db at %#x did not map: the supplies cannot be looked up\n", phys);
+		} else if (!(pcie_db->magic[0] == 0xdb && pcie_db->magic[1] == 0x30 && pcie_db->magic[2] == 0x03 &&
+		    pcie_db->magic[3] == 0x0c)) {
+			printf("wifi: PCIe: there is memory at %#x but it is not RPMh's cmd-db (magic %02x %02x %02x %02x, "
+			    "version %u)\n", phys, pcie_db->magic[0], pcie_db->magic[1], pcie_db->magic[2],
+			    pcie_db->magic[3], pcie_db->version);
+			pcie_db = NULL;
+		} else {
+			printf("wifi: PCIe: RPMh's cmd-db at %#x, version %u\n", phys, pcie_db->version);
+		}
+	}
+	return pcie_db;
+}
+
+/* The sequencer's TCS registers, in the layout its own version number gives (see above). */
+struct pcie_tcs_layout {
+	uint32_t cmd_offset, wait, control, status, enabled;
+	uint32_t msgid, addr, data, cmdstatus;
+};
+static const struct pcie_tcs_layout pcie_tcs_v2 = { 20, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38, 0x3c };
+static const struct pcie_tcs_layout pcie_tcs_v3 = { 24, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c, 0x40 };
+
+#define PCIE_RSC_TCS_OFFSET     0xd00           /* dt qcom,tcs-offset */
+#define PCIE_RSC_TCS(n)         (PCIE_RSC_TCS_OFFSET + 672 * (n))
+#define PCIE_RSC_IRQ_STATUS     0x004
+#define PCIE_RSC_IRQ_CLEAR      0x008
+#define PCIE_TCS_AMC_ENABLE     (1u << 16)      /* TCS_AMC_MODE_ENABLE, mainline rpmh-rsc.c */
+#define PCIE_TCS_TRIGGER        (1u << 24)      /* TCS_AMC_MODE_TRIGGER */
+#define PCIE_MSGID_WRITE_WAITED (8u | (1u << 8) | (1u << 16))   /* len 8, response required, write */
+
+static const struct pcie_tcs_layout *pcie_layout;
+static uint32_t pcie_tcs_count, pcie_tcs_commands;
+
+/* Read the sequencer's id and configuration, pick the layout, and say what it has. */
+static bool
+pcie_sequencer(void)
+{
+	static bool tried;
+	uint32_t phys = PCIE_RSC_PHYS, id, config, version;
+
+	if (pcie_layout != NULL) {
+		return true;
+	}
+	if (!tried) {
+		tried = true;
+		PE_parse_boot_argn("wifi_pcie_rsc", &phys, sizeof(phys));
+		pcie_rsc = ml_io_map(phys, PCIE_RSC_SIZE);
+		if (pcie_rsc == 0) {
+			printf("wifi: PCIe: the sequencer at %#x did not map: nothing is read or voted\n", phys);
+			return false;
+		}
+		id = rd(pcie_rsc);
+		config = rd(pcie_rsc + 0x00c);
+		version = (id >> 16) & 0xff;
+		pcie_layout = version >= 3 ? &pcie_tcs_v3 : &pcie_tcs_v2;
+		pcie_tcs_count = (config >> 6) & 0x3f;          /* DRV_NUM_TCS, mainline's bits */
+		pcie_tcs_commands = (config >> 27) & 0x1f;      /* DRV_NCPT */
+		printf("wifi: PCIe: the sequencer at %#x: id %#x (version %u.%u), configuration %#x: %u TCSs of %u commands, "
+		    "layout %s\n", phys, id, version, (id >> 8) & 0xff, config, pcie_tcs_count, pcie_tcs_commands,
+		    version >= 3 ? "3.0" : "2.7");
+		if (pcie_tcs_count == 0 || pcie_tcs_count > 8) {
+			printf("wifi: PCIe: %u TCSs is not a number this knows (the dt says eight): nothing is voted\n",
+			    pcie_tcs_count);
+			pcie_layout = NULL;
+			return false;
+		}
+		if (pcie_tcs_commands == 0) {
+			pcie_tcs_commands = 1;
+		}
+		if (pcie_tcs_commands > 16) {
+			pcie_tcs_commands = 16;
+		}
+	}
+	return pcie_layout != NULL;
+}
+
+/* What every TCS holds: enough to see the boot chain's votes and whether a slot is free. */
+static void
+pcie_show_tcs(void)
+{
+	if (!pcie_sequencer()) {
+		return;
+	}
+	for (uint32_t t = 0; t < pcie_tcs_count; t++) {
+		uint32_t at = PCIE_RSC_TCS(t);
+		uint32_t enabled = rd(pcie_rsc + at + pcie_layout->enabled);
+		uint32_t control = rd(pcie_rsc + at + pcie_layout->control);
+		uint32_t status = rd(pcie_rsc + at + pcie_layout->status);
+
+		printf("wifi: PCIe:   TCS %u: status %#x%s, control %#x%s, commands enabled %#x\n", t, status,
+		    status != 0 ? " (idle)" : " (BUSY)", control, (control & PCIE_TCS_TRIGGER) ? " TRIGGER" : "",
+		    enabled);
+		for (uint32_t c = 0; c < pcie_tcs_commands; c++) {
+			uint32_t base = pcie_rsc + at + pcie_layout->cmd_offset * c;
+			uint32_t where = rd(base + pcie_layout->addr);
+			uint32_t value = rd(base + pcie_layout->data);
+			uint32_t cmdstatus = rd(base + pcie_layout->cmdstatus);
+
+			if (where == 0 && !(enabled & (1u << c))) {
+				continue;
+			}
+			printf("wifi: PCIe:     command %u%s: msgid %#x, address %#x, value %#x, status %#x\n", c,
+			    enabled & (1u << c) ? "" : " (not enabled)", rd(base + pcie_layout->msgid), where, value, cmdstatus);
+		}
+	}
+}
+
+/* One batch through one TCS: the commands' addresses and values, waited for. True: RPMh said done. */
+static bool
+pcie_rpmh_write(uint32_t tcs, unsigned n, const uint32_t *addresses, const uint32_t *values)
+{
+	uint32_t all = (1u << n) - 1, done = 0;
+	uint32_t base = pcie_rsc + PCIE_RSC_TCS(tcs);
+
+	if (rd(base + pcie_layout->status) == 0) {
+		printf("wifi: PCIe: TCS %u is busy (control %#x): not used\n", tcs, rd(base + pcie_layout->control));
+		return false;
+	}
+	wr(pcie_rsc + PCIE_RSC_IRQ_CLEAR, 1u << tcs);
+	for (unsigned i = 0; i < n; i++) {
+		uint32_t at = base + pcie_layout->cmd_offset * i;
+
+		wr(at + pcie_layout->msgid, PCIE_MSGID_WRITE_WAITED);
+		wr(at + pcie_layout->addr, addresses[i]);
+		wr(at + pcie_layout->data, values[i]);
+	}
+	wr(base + pcie_layout->wait, all);
+	wr(base + pcie_layout->enabled, all);
+	wr(base + pcie_layout->control, rd(base + pcie_layout->control) & ~PCIE_TCS_TRIGGER);
+	wr(base + pcie_layout->control, rd(base + pcie_layout->control) | PCIE_TCS_AMC_ENABLE);
+	wr(base + pcie_layout->control, rd(base + pcie_layout->control) | PCIE_TCS_TRIGGER);
+	for (unsigned waited = 0; waited < 200 && !done; waited++) {
+		unsigned completed = 0;
+
+		for (unsigned i = 0; i < n; i++) {
+			completed += (rd(base + pcie_layout->cmd_offset * i + pcie_layout->cmdstatus) >> 16) & 1u;
+		}
+		done = (rd(pcie_rsc + PCIE_RSC_IRQ_STATUS) & (1u << tcs)) || completed == n;
+		if (!done) {
+			delay_for_interval(100, NSEC_PER_USEC);
+		}
+	}
+	printf("wifi: PCIe: TCS %u: %s; interrupt status %#x, the commands' status", tcs,
+	    done ? "all commands completed" : "DID NOT COMPLETE", rd(pcie_rsc + PCIE_RSC_IRQ_STATUS));
+	for (unsigned i = 0; i < n; i++) {
+		printf(" %#x", rd(base + pcie_layout->cmd_offset * i + pcie_layout->cmdstatus));
+	}
+	printf("\n");
+	wr(pcie_rsc + PCIE_RSC_IRQ_CLEAR, 1u << tcs);
+	wr(base + pcie_layout->control, rd(base + pcie_layout->control) & ~(PCIE_TCS_TRIGGER | PCIE_TCS_AMC_ENABLE));
+	wr(base + pcie_layout->enabled, 0);
+	return done != 0;
+}
+
+/* Step 2c: vote the seven rails on. Nothing is written unless every one of them resolves and a TCS
+ * with no enabled command is found. */
+static void
+pcie_power_on(void)
+{
+	uint32_t on = 0, want_tcs = 1, chosen = 0;
+	uint32_t addresses[8], volts[8], enables[8];
+	const struct cmd_db_entry *entries[8];
+
+	PE_parse_boot_argn("wifi_pcie_pwr", &on, sizeof(on));
+	if (on == 0) {
+		printf("wifi: PCIe: step 2c: not voted (wifi_pcie_pwr=1 does it)\n");
+		return;
+	}
+	if (pcie_cmd_db() == NULL || !pcie_sequencer()) {
+		printf("wifi: PCIe: step 2c: no cmd-db or no sequencer: NOTHING IS VOTED\n");
+		return;
+	}
+	for (unsigned i = 0; i < WIFI_RAILS; i++) {
+		entries[i] = cmd_db_find(pcie_db, wifi_rails[i].resource, 0);
+		if (entries[i] == NULL) {
+			printf("wifi: PCIe: step 2c: %s (%s) is not in cmd-db: NOTHING IS VOTED\n",
+			    wifi_rails[i].supply, wifi_rails[i].resource);
+			return;
+		}
+		addresses[i] = entries[i]->address;
+		volts[i] = wifi_rails[i].millivolt;
+		enables[i] = 1;
+	}
+
+	/* A TCS whose slots are all disabled: the requested one first, then the two "at once" ones, then
+	 * the rest. Never one with an enabled command in it -- that is somebody's live vote. */
+	PE_parse_boot_argn("wifi_pcie_tcs", &want_tcs, sizeof(want_tcs));
+	{
+		uint32_t candidates[8], ncandidates = 0, found = 0;
+
+		candidates[ncandidates++] = want_tcs < pcie_tcs_count ? want_tcs : (pcie_tcs_count > 1 ? 1 : 0);
+		for (uint32_t t = 0; t < pcie_tcs_count && ncandidates < 8; t++) {
+			if (t != candidates[0]) {
+				candidates[ncandidates++] = t;
+			}
+		}
+		for (uint32_t o = 0; o < ncandidates && !found; o++) {
+			uint32_t t = candidates[o];
+			uint32_t status = rd(pcie_rsc + PCIE_RSC_TCS(t) + pcie_layout->status);
+			uint32_t enabled = rd(pcie_rsc + PCIE_RSC_TCS(t) + pcie_layout->enabled);
+
+			if (status != 0 && enabled == 0) {
+				chosen = t;
+				found = 1;
+			} else {
+				printf("wifi: PCIe: step 2c: TCS %u is not free (status %#x, commands enabled %#x)\n", t, status,
+				    enabled);
+			}
+		}
+		if (!found) {
+			printf("wifi: PCIe: step 2c: no free TCS: NOTHING IS VOTED\n");
+			return;
+		}
+	}
+
+	printf("wifi: PCIe: step 2c: voting the radio's seven supplies through TCS %u\n", chosen);
+	for (unsigned i = 0; i < WIFI_RAILS; i++) {
+		printf("wifi: PCIe:   %-15s %-7s at %#010x: %u mV, then enabled\n", wifi_rails[i].supply,
+		    wifi_rails[i].resource, addresses[i], volts[i]);
+	}
+	/* Voltages first, in batches the TCS can hold; then the enables. A rail is never enabled before
+	 * the batch that asked for its voltage has completed. */
+	for (unsigned at = 0; at < WIFI_RAILS; at += pcie_tcs_commands) {
+		unsigned n = WIFI_RAILS - at < pcie_tcs_commands ? (unsigned)WIFI_RAILS - at : pcie_tcs_commands;
+
+		if (!pcie_rpmh_write(chosen, n, &addresses[at], &volts[at])) {
+			printf("wifi: PCIe: step 2c: the voltages were NOT taken: the enables are not voted\n");
+			return;
+		}
+	}
+	for (unsigned at = 0; at < WIFI_RAILS; at += pcie_tcs_commands) {
+		unsigned n = WIFI_RAILS - at < pcie_tcs_commands ? (unsigned)WIFI_RAILS - at : pcie_tcs_commands;
+
+		if (!pcie_rpmh_write(chosen, n, &addresses[at], &enables[at])) {
+			printf("wifi: PCIe: step 2c: the enables were NOT taken\n");
+			return;
+		}
+	}
+	printf("wifi: PCIe: step 2c: the seven supplies have been voted: the module has voltage now\n");
+	pcie_show_tcs();
+}
 
 static void
 pcie_show_power(void)
 {
-	/* The two mappings, each checked: ml_io_map can fail, and cmd_db_there() dereferences its
-	 * pointer before asking whether that went well -- which is what the 11:18 run died of, with
-	 * the log ending on the last line of step 2. */
-	if (cmd_db == NULL) {
-		cmd_db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);       /* memory, not registers */
-	}
-	if (cmd_db == NULL || !cmd_db_there()) {
-		printf("wifi: PCIe: RPMh's cmd-db is not at %#lx (pointer %p): the supplies cannot be looked up\n",
-		    (unsigned long)CMD_DB_PHYS, (const void *)cmd_db);
+	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
+	if (pcie_cmd_db() == NULL) {
 		return;
 	}
-	need(&rsc);
-	if (rsc.base == 0) {
-		printf("wifi: PCIe: the sequencer at %#x did not map: its slots are not read\n", rsc.phys);
+	if (!pcie_sequencer()) {
+		return;
 	}
-	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
-	for (unsigned i = 0; i < sizeof(wifi_rails) / sizeof(wifi_rails[0]); i++) {
-		const struct cmd_db_entry *entry = rpmh_resource(wifi_rails[i].resource, 0);
+	for (unsigned i = 0; i < WIFI_RAILS; i++) {
+		const struct cmd_db_entry *entry = cmd_db_find(pcie_db, wifi_rails[i].resource, 0);
 		unsigned found = 0;
 
 		if (entry == NULL) {
 			printf("wifi: PCIe:   %-15s %-7s NOT in cmd-db\n", wifi_rails[i].supply, wifi_rails[i].resource);
 			continue;
 		}
-		printf("wifi: PCIe:   %-15s %-7s address %#010x, want %u mV", wifi_rails[i].supply,
-		    wifi_rails[i].resource, entry->address, wifi_rails[i].microvolt / 1000);
+		printf("wifi: PCIe:   %-15s %-7s address %#010x, the radio asks for %u mV", wifi_rails[i].supply,
+		    wifi_rails[i].resource, entry->address, wifi_rails[i].millivolt);
 		/* what the sequencer's slots hold for that address: a vote that is already there */
-		for (unsigned t = 0; rsc.base != 0 && t < 8; t++) {
-			uint32_t enabled = rd(rsc.base + RSC_TCS(t) + TCS_ENABLED);
+		for (uint32_t t = 0; t < pcie_tcs_count; t++) {
+			uint32_t at = PCIE_RSC_TCS(t);
+			uint32_t enabled = rd(pcie_rsc + at + pcie_layout->enabled);
 
-			for (unsigned c = 0; c < 16; c++) {
-				if (rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 4) != entry->address) {
+			for (uint32_t c = 0; c < pcie_tcs_commands; c++) {
+				uint32_t base = pcie_rsc + at + pcie_layout->cmd_offset * c;
+
+				if (rd(base + pcie_layout->addr) != entry->address) {
 					continue;
 				}
-				printf("; TCS %u/%u = %#x%s", t, c, rd(rsc.base + RSC_TCS(t) + TCS_COMMAND(c) + 8),
+				printf("; TCS %u/%u = %#x%s", t, c, rd(base + pcie_layout->data),
 				    enabled & (1u << c) ? " (enabled)" : "");
 				found++;
 			}
@@ -4720,6 +5020,8 @@ redwood_pcie_probe(uint32_t step)
 	/* step 2b: the supplies the module needs, read through RPMh's own tables (no writes here) */
 	if (step >= 2) {
 		pcie_show_power();
+		/* step 2c: the votes (wifi_pcie_pwr=1), before anything is taken out of reset */
+		pcie_power_on();
 	}
 	if (step < 3) return;
 
