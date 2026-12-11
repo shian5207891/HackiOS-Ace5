@@ -4158,6 +4158,7 @@ redwood_wifi_quiesce(void)
 static void redwood_pcie_probe(uint32_t step);
 static void redwood_pcie_thread(void *parameter, wait_result_t result);
 static uint32_t pcie_probe_step;
+static uint32_t pcie_probe_delay = 30;  /* wifi_pcie_delay=N: seconds to wait, 0 = here and now (see the thread) */
 #define REDWOOD_SOC_BASE        0x00400000ul    /* where the loader says the phone's peripherals begin (its "redwood") */
 
 extern vm_offset_t pe_arm_get_soc_base_phys(void);
@@ -4562,8 +4563,8 @@ static const struct { uint32_t halt, vote, bit; uint32_t hwcg; const char *name;
  * wifi_pcie_delay=N moves it: with the 2.6 GB system image absent (NOSYS=1, the small root only) the
  * kernel dies in launchd's exec before thirty seconds are up, so the probe never ran at all -- the
  * 12-11 run's log ends there. N of a few seconds runs it during early boot instead, which is what a
- * bring-up probe of GCC/PHY/RPMh needs; the console text the loader keeps is what a hang leaves. */
-static uint32_t pcie_probe_delay = 30;
+ * bring-up probe of GCC/PHY/RPMh needs; the console text the loader keeps is what a hang leaves.
+ * (pcie_probe_delay itself is declared with pcie_probe_step, near the top of the file.) */
 
 static void
 redwood_pcie_thread(void *parameter, __unused wait_result_t result)
