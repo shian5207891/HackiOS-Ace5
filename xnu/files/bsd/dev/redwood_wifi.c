@@ -4824,15 +4824,25 @@ pcie_power_on(void)
 		enables[i] = 1;
 	}
 
-	/* A TCS whose slots are all disabled: the requested one first, then the two "at once" ones, then
-	 * the rest. Never one with an enabled command in it -- that is somebody's live vote. */
-	PE_parse_boot_argn("wifi_pcie_tcs", &want_tcs, sizeof(want_tcs));
+	/* A TCS whose slots are all disabled, and only one of the first two: the sequencer's TCSs come in
+	 * groups (the two asked "at once", then the sleep set, then the wake set), and a vote written into
+	 * a sleep or wake slot is not an active-only vote. wifi_pcie_tcs=N picks one of the two by hand;
+	 * otherwise the second one first, which is the one the camera's bring-up used. Never a TCS with an
+	 * enabled command in it -- that is somebody's live vote -- and if neither is free, nothing is
+	 * written at all rather than guessed into another group. */
 	{
-		uint32_t candidates[8], ncandidates = 0, found = 0;
+		uint32_t candidates[2], ncandidates = 0, found = 0, first = 1;
+		bool asked = PE_parse_boot_argn("wifi_pcie_tcs", &want_tcs, sizeof(want_tcs));
 
-		candidates[ncandidates++] = want_tcs < pcie_tcs_count ? want_tcs : (pcie_tcs_count > 1 ? 1 : 0);
-		for (uint32_t t = 0; t < pcie_tcs_count && ncandidates < 8; t++) {
-			if (t != candidates[0]) {
+		if (asked && want_tcs < pcie_tcs_count) {
+			first = want_tcs;
+		}
+		if (first >= pcie_tcs_count) {
+			first = 0;
+		}
+		candidates[ncandidates++] = first;
+		for (uint32_t t = 0; t < 2 && t < pcie_tcs_count; t++) {
+			if (t != first) {
 				candidates[ncandidates++] = t;
 			}
 		}
