@@ -1518,6 +1518,7 @@ ufs_survey(void)
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
+#define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
 
@@ -1619,6 +1620,7 @@ static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
+static int block_dsu_part = -1;         /* the DSU image's entry (BLOCK_PART_DSU); -1: none */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
 
 /* the bytes of a device path before its end node */
@@ -1906,6 +1908,189 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 	return 1;
 }
 
+/* (the DSU image's place on the storage: see "oem dsu" below) */
+static efi_status dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest);
+#define DSU_MAX_EXTENTS 4096
+#define LP_GEOMETRY_MAGIC 0x616c4467u
+#define LP_HEADER_MAGIC   0x414c5030u
+
+static struct {
+	uint64_t sector, count;         /* in userdata, 512-byte sectors */
+} dsu_extent[DSU_MAX_EXTENTS];
+static unsigned dsu_extents;
+static uint64_t dsu_bytes;
+
+static efi_block_io *
+partition_named(const char *want)
+{
+	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+	efi_handle *handles;
+	uint64_t count;
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+		return NULL;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		efi_partition_info *info;
+		efi_block_io *bio;
+		char name[40];
+		unsigned k = 0;
+
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2 ||
+		    EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
+			continue;
+		}
+		ufs_name(info, name, sizeof(name));
+		while (want[k] != 0 && name[k] == want[k]) {
+			k++;
+		}
+		if (want[k] == 0 && name[k] == 0) {
+			return bio;
+		}
+	}
+	return NULL;
+}
+
+/* The extents of system_gsi from one lp_metadata found at `at` in buffer `p` (geometry first); 0 = none. */
+static int
+dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
+{
+	const uint8_t *h = p + 4096;
+	uint32_t header_size, tables_size, po, pn, ps, eo, en, es;
+	const uint8_t *t;
+
+	if (room < 4096 + 256 || *(const uint32_t *)h != LP_HEADER_MAGIC) {
+		return 0;
+	}
+	header_size = *(const uint32_t *)(h + 8);
+	tables_size = *(const uint32_t *)(h + 44);
+	if (header_size < 128 || header_size > 256 || tables_size > room - 4096 - header_size) {
+		return 0;
+	}
+	t = h + header_size;
+	po = *(const uint32_t *)(h + 80), pn = *(const uint32_t *)(h + 84), ps = *(const uint32_t *)(h + 88);
+	eo = *(const uint32_t *)(h + 92), en = *(const uint32_t *)(h + 96), es = *(const uint32_t *)(h + 100);
+	if (ps < 52 || es < 24 || (uint64_t)po + (uint64_t)pn * ps > tables_size || (uint64_t)eo + (uint64_t)en * es > tables_size) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < pn; i++) {
+		const uint8_t *e = t + po + (uint64_t)i * ps;
+		static const char want[] = "system_gsi";
+		uint32_t first, n;
+		uint64_t bytes = 0;
+		unsigned k = 0;
+
+		while (k < sizeof(want) && e[k] == (uint8_t)want[k]) {
+			k++;
+		}
+		if (k != sizeof(want)) {
+			continue;
+		}
+		first = *(const uint32_t *)(e + 40);
+		n = *(const uint32_t *)(e + 44);
+		if (n == 0 || n > DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
+			return 0;
+		}
+		for (uint32_t x = 0; x < n; x++) {
+			const uint8_t *ex = t + eo + (uint64_t)(first + x) * es;
+			uint64_t count = *(const uint64_t *)ex, sector = *(const uint64_t *)(ex + 12);
+
+			if (*(const uint32_t *)(ex + 8) != 0 /* linear */ || sector + count > userdata_sectors) {
+				return 0;
+			}
+			dsu_extent[x].sector = sector;
+			dsu_extent[x].count = count;
+			bytes += count * 512;
+		}
+		dsu_extents = n;
+		dsu_bytes = bytes;
+		return 1;
+	}
+	return 0;
+}
+
+/* Find system_gsi's extents; 1 if there is exactly one plausible copy of the metadata (older ones a rename left are ignored when they agree). */
+static int
+dsu_find(efi_block_io **userdata_out)
+{
+	efi_block_io *meta = partition_named("metadata"), *data = partition_named("userdata");
+	uint64_t bs, meta_bytes, chunk = sizeof(ufs_buffer), found = 0;
+	uint64_t first_bytes = 0, first_extents = 0, first_sector = 0;
+
+	if (meta == NULL || data == NULL) {
+		print("dsu: no %s partition\n", meta == NULL ? "metadata" : "userdata");
+		return 0;
+	}
+	bs = meta->media->block_size;
+	meta_bytes = (meta->media->last_block + 1) * bs;
+	for (uint64_t at = 0; at < meta_bytes; at += chunk - 64 * 1024) {
+		uint64_t n = meta_bytes - at < chunk ? meta_bytes - at : chunk;
+
+		n -= n % bs;
+		if (EFI_ERROR(meta->read_blocks(meta, meta->media->media_id, at / bs, n, ufs_buffer))) {
+			print("dsu: metadata read failed at %x\n", at);
+			return 0;
+		}
+		/* only blocks in the first part of the window start a copy: the last 64 KB are read again next time */
+		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - 64 * 1024 || at + n == meta_bytes); b += 4096) {
+			if (*(const uint32_t *)(ufs_buffer + b) != LP_GEOMETRY_MAGIC ||
+			    !dsu_parse(ufs_buffer + b, n - b, (data->media->last_block + 1) * data->media->block_size / 512)) {
+				continue;
+			}
+			print("dsu: lp_metadata at %x of metadata: system_gsi %d bytes in %d extents, the first at sector %x\n",
+			    at + b, dsu_bytes, (uint64_t)dsu_extents, dsu_extent[0].sector);
+			if (found++ == 0) {
+				first_bytes = dsu_bytes, first_extents = dsu_extents, first_sector = dsu_extent[0].sector;
+			} else if (dsu_bytes != first_bytes || dsu_extents != first_extents || dsu_extent[0].sector != first_sector) {
+				print("dsu: two different copies of the metadata: not choosing\n");
+				return 0;
+			}
+		}
+	}
+	if (found == 0) {
+		print("dsu: no lp_metadata with a system_gsi in the metadata partition\n");
+		return 0;
+	}
+	*userdata_out = data;
+	return 1;
+}
+
+/* `n` bytes of the DSU image from byte `offset` (both whole blocks), through its extents */
+static efi_status
+dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest)
+{
+	uint64_t bs = data->media->block_size, image_at = 0;
+
+	if (offset + n > dsu_bytes || offset % bs || n % bs) {
+		return 0x8000000000000002ULL;   /* EFI_INVALID_PARAMETER */
+	}
+	for (unsigned x = 0; x < dsu_extents && n > 0; x++) {
+		uint64_t len = dsu_extent[x].count * 512;
+
+		while (n > 0 && offset < image_at + len) {
+			uint64_t at = dsu_extent[x].sector * 512 + (offset - image_at), piece = image_at + len - offset;
+			efi_status st;
+
+			if (piece > n) {
+				piece = n;
+			}
+			if (at % bs) {
+				return 0x8000000000000002ULL;
+			}
+			st = data->read_blocks(data, data->media->media_id, at / bs, piece, dest);
+			if (EFI_ERROR(st)) {
+				return st;
+			}
+			dest += piece;
+			offset += piece;
+			n -= piece;
+		}
+		image_at += len;
+	}
+	return n == 0 ? 0 : 0x8000000000000002ULL;
+}
+
 static void
 block_start(void)
 {
@@ -2000,6 +2185,33 @@ block_start(void)
 		bp->lun = units[u].lun;
 		bp->flags = BLOCK_PART_UNIT;
 		block_bios[block_shared.parts++] = units[u].bio;
+	}
+	/*
+	 * The iOS system image installed as an Android DSU image, as one more partition: "dsu", its
+	 * blocks those of the image, wherever on userdata its extents put them (block_poll). Read only.
+	 */
+	{
+		efi_block_io *data;
+		uint64_t saved = log_len;
+
+		block_dsu_part = -1;
+		if (block_shared.parts < BLOCK_MAX_PARTS && dsu_find(&data) && data->media->block_size == 4096) {
+			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+
+			memset(bp, 0, sizeof(*bp));
+			bp->name[0] = 'd', bp->name[1] = 's', bp->name[2] = 'u';
+			bp->block_size = 4096;
+			bp->blocks = dsu_bytes / 4096;
+			bp->unit = 0xffff;
+			bp->lun = 0xff;
+			bp->flags = BLOCK_PART_DSU;
+			block_dsu_part = (int)block_shared.parts;
+			block_bios[block_shared.parts++] = data;
+			print("ufs: dsu: the DSU image as partition %d, %d blocks of 4096 in %d extents\n",
+			    (uint64_t)block_dsu_part, bp->blocks, (uint64_t)dsu_extents);
+		} else {
+			log_len = saved;        /* (no DSU image: nothing to say about it) */
+		}
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
@@ -2151,8 +2363,16 @@ block_poll(void)
 			}
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
+		} else if ((int)part == block_dsu_part) {
+			if (op != BLOCK_OP_READ) {
+				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
+				bytes = 0;
+			} else {
+				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
+				flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
+			}
 		} else if (op == BLOCK_OP_WRITE) {
-			if (!HACKIOS_STORAGE_WRITES || block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
+			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
 				/* not darwin, or not past what the build writes from the computer: never */
 				if (block_writes_refused++ < 8) {
 					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
@@ -3701,10 +3921,153 @@ starts_with(const char *s, const char *prefix)
  * One command from the host. While a kernel runs on another core (running_live) only what does
  * not disturb it: questions, the screen, the log so far, and "oem stop".
  */
+/* ------------------------------------------------------------------------ */
+/* The iOS system image as an Android DSU image ("oem dsu")                  */
+
+/*
+ * Android's Dynamic System Updates keep an installed image in userdata as a pinned file, written
+ * beneath the metadata encryption (libfiemap maps it with dm-linear onto the raw partition and
+ * writes it through that), so on the storage it is plaintext. Where it is, libfiemap writes down
+ * in /metadata/gsi/dsu/<slot>/lp_metadata: a liblp geometry block (4 KB) followed by a metadata
+ * header and tables whose one partition, "system_gsi", lists the extents in 512-byte sectors of
+ * userdata. /metadata is not encrypted; this loader has no ext4 reader and does not need one: the
+ * file is small, and its blocks are found by their magic in the raw partition.
+ *
+ * "oem dsu"          say what was found (read only)
+ * "oem dsu load N"   read the first N bytes (hex) of system_gsi into the resident area: the image
+ *                    the kernel mounts as /dev/md0, as "oem ramdisk" would have had it over USB
+ * Nothing here writes to the storage.
+ */
+/*
+ * Write `n` bytes (whole blocks) at byte `offset` of system_gsi, and nowhere else: each piece is put
+ * where the extents say that part of the image lives, and read back. 1 if all went in and came
+ * back the same.
+ */
+static uint8_t dsu_check[8u << 20] __attribute__((aligned(4096)));
+
+static int
+dsu_write(efi_block_io *data, uint64_t offset, const uint8_t *src, uint64_t n)
+{
+	uint64_t bs = data->media->block_size, image_at = 0;
+
+	if (bs == 0 || offset % bs || n % bs || offset + n > dsu_bytes) {
+		print("dsu: patch at %x of %d bytes: not whole blocks inside the image\n", offset, n);
+		return 0;
+	}
+	for (unsigned x = 0; x < dsu_extents && n > 0; x++) {
+		uint64_t len = dsu_extent[x].count * 512, start = dsu_extent[x].sector * 512;
+
+		if (offset >= image_at + len) {
+			image_at += len;
+			continue;
+		}
+		while (n > 0 && offset < image_at + len) {
+			uint64_t at = start + (offset - image_at);
+			uint64_t piece = image_at + len - offset;
+
+			if (piece > n) {
+				piece = n;
+			}
+			if (piece > sizeof(dsu_check)) {
+				piece = sizeof(dsu_check);
+			}
+			if (at % bs || EFI_ERROR(data->write_blocks(data, data->media->media_id, at / bs, piece, (void *)src)) ||
+			    EFI_ERROR(data->flush_blocks(data)) ||
+			    EFI_ERROR(data->read_blocks(data, data->media->media_id, at / bs, piece, dsu_check)) ||
+			    memcmp(dsu_check, src, piece) != 0) {
+				print("dsu: patch: writing %d bytes at sector %x failed or did not read back\n", piece, at / 512);
+				return 0;
+			}
+			src += piece;
+			offset += piece;
+			n -= piece;
+		}
+		image_at += len;
+	}
+	return n == 0;
+}
+
+static efi_block_io *dsu_patch_data;     /* "oem dsu patch": the next download goes into the image */
+static uint64_t dsu_patch_offset;
+
+static void
+dsu_command(char *cmd)
+{
+	efi_block_io *data;
+	struct payload_info pi;
+	uint64_t want, got = 0, t0;
+	uint8_t *dest;
+
+	log_len = 0;
+	if (!dsu_find(&data)) {
+		fb_reply("FAIL", "no DSU image (see oem log)");
+		return;
+	}
+	if (starts_with(cmd, "oem dsu patch ")) {
+		/*
+		 * "oem dsu patch OFFSET" (hex): the next download (whole blocks, at most the download buffer)
+		 * replaces those bytes of the image on the storage -- and in the resident area, if the image
+		 * is loaded there.
+		 */
+		dsu_patch_offset = parse_number(cmd + 14, 16);
+		if (dsu_patch_offset >= dsu_bytes || dsu_patch_offset % data->media->block_size) {
+			fb_reply("FAIL", "bad offset");
+			return;
+		}
+		dsu_patch_data = data;
+		fb_reply("OKAY", "");
+		return;
+	}
+	if (!starts_with(cmd, "oem dsu load ")) {
+		fb_reply("OKAY", "");
+		return;
+	}
+	want = parse_number(cmd + 13, 16);
+	parse_payload(&pi, 0);
+	if (want == 0 || want > dsu_bytes || !choose_window(&pi) ||
+	    want > win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE) {
+		fb_reply("FAIL", "bad size or no memory window");
+		return;
+	}
+	log_len = 0;
+	dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
+	t0 = READ_SYSREG(CNTVCT_EL0);
+	for (unsigned x = 0; x < dsu_extents && got < want; x++) {
+		uint64_t bs = data->media->block_size, start = dsu_extent[x].sector * 512, left = dsu_extent[x].count * 512;
+
+		if (start % bs) {
+			fb_reply("FAIL", "extent not block aligned");
+			return;
+		}
+		while (left > 0 && got < want) {
+			uint64_t n = left < (8u << 20) ? left : (8u << 20);
+
+			if (want - got < n) {
+				n = (want - got + bs - 1) / bs * bs;
+			}
+			if (EFI_ERROR(data->read_blocks(data, data->media->media_id, start / bs, n, dest + got))) {
+				print("dsu: read failed at sector %x\n", start / 512);
+				resident_rd_size = 0;
+				fb_reply("FAIL", "read failed");
+				return;
+			}
+			start += n;
+			left -= n;
+			got += n;
+		}
+	}
+	resident_rd_size = want;
+	print("dsu: %d bytes read into the resident area in %d ms\n", want,
+	    (READ_SYSREG(CNTVCT_EL0) - t0) / (READ_SYSREG(CNTFRQ_EL0) / 1000));
+	fb_reply("OKAY", "");
+}
+
 static void
 fb_command(char *cmd)
 {
 	int busy = running_live != NULL;
+
+	host_last_cmd = READ_SYSREG(CNTVCT_EL0);
 
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
@@ -3738,15 +4101,112 @@ fb_command(char *cmd)
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "screen") && SCREEN.base != 0) {
-				/* width height bytes-per-row */
-				uint32_t mark = log_len;
-				print("%d %d %d", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, (uint64_t)SCREEN.stride);
-				log_buf[log_len] = 0;
-				fb_reply("OKAY", log_buf + mark);
-				log_len = mark;
+				/* width height bytes-per-row -- formatted here, not through the log, which a kernel run leaves full */
+				char geom[40], *o = geom;
+				uint64_t v[3] = { SCREEN.width, SCREEN.height, SCREEN.stride };
+				for (int k = 0; k < 3; k++) {
+					char digits[20];
+					int nd = 0;
+					uint64_t x = v[k];
+					do {
+						digits[nd++] = (char)('0' + x % 10);
+						x /= 10;
+					} while (x);
+					if (k) {
+						*o++ = ' ';
+					}
+					while (nd) {
+						*o++ = digits[--nd];
+					}
+				}
+				*o = 0;
+				fb_reply("OKAY", geom);
 			} else {
 				fb_reply("OKAY", "");
 			}
+		} else if (starts_with(cmd, "oem read ") && !busy) {
+			/*
+			 * "oem read NAME OFFSET LENGTH" (hex; whole blocks, at most 2 MB): that part of a GPT
+			 * partition into the staged buffer, for "fastboot get_staged". Read only -- for taking a
+			 * look at what Android has (its vendor modules in super, say) without root.
+			 */
+			char name[40];
+			unsigned k = 0;
+			const char *c = cmd + 9;
+			uint64_t off, len;
+			efi_block_io *bio;
+
+			while (*c != 0 && *c != ' ' && k + 1 < sizeof(name)) {
+				name[k++] = *c++;
+			}
+			name[k] = 0;
+			while (*c == ' ') {
+				c++;
+			}
+			off = parse_number(c, 16);
+			while (*c != 0 && *c != ' ') {
+				c++;
+			}
+			while (*c == ' ') {
+				c++;
+			}
+			len = parse_number(c, 16);
+			bio = partition_named(name);
+			if (bio == NULL || len == 0 || len > sizeof(out_buf) || off % bio->media->block_size ||
+			    len % bio->media->block_size || off + len > (bio->media->last_block + 1) * bio->media->block_size ||
+			    EFI_ERROR(bio->read_blocks(bio, bio->media->media_id, off / bio->media->block_size, len, out_buf))) {
+				fb_reply("FAIL", "no such partition, or out of it");
+				return;
+			}
+			staged_data = out_buf;
+			staged_len = len;
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem dsu") && !busy) {
+			dsu_command(cmd);
+		} else if (starts_with(cmd, "oem ramdisk crc") && !busy) {
+			/*
+			 * "oem ramdisk crc": a CRC-32 of each 256 MB of the resident image into the log (then "oem
+			 * log"): whether a run left it as it was uploaded, and which parts it changed.
+			 */
+			static uint32_t table[256];
+			const uint8_t *base = (const uint8_t *)(win_base + RESIDENT_RD_OFFSET);
+
+			if (table[1] == 0) {
+				for (uint32_t i = 0; i < 256; i++) {
+					uint32_t c = i;
+
+					for (int k = 0; k < 8; k++) {
+						c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+					}
+					table[i] = c;
+				}
+			}
+			log_len = 0;            /* (the log of a run fills it: these lines would be dropped) */
+			print("ramdisk crc: %d bytes at %x\n", resident_rd_size, win_base + RESIDENT_RD_OFFSET);
+			for (uint64_t at = 0; at < resident_rd_size; at += RAMDISK_CRC_CHUNK) {
+				uint64_t n = resident_rd_size - at < RAMDISK_CRC_CHUNK ? resident_rd_size - at : RAMDISK_CRC_CHUNK;
+				uint32_t c = 0xffffffffu;
+
+				for (uint64_t i = 0; i < n; i++) {
+					c = table[(c ^ base[at + i]) & 0xff] ^ (c >> 8);
+				}
+				print("ramdisk crc %d: %x\n", at / RAMDISK_CRC_CHUNK, (uint64_t)~c);
+			}
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem ramdisk patch ") && !busy) {
+			/*
+			 * "oem ramdisk patch OFFSET" (hex): the next download overwrites the resident image from
+			 * OFFSET on -- an image changed in a few places is sent as those places only.
+			 */
+			uint64_t at = parse_number(cmd + 18, 16);
+
+			if (resident_rd_size == 0 || at >= resident_rd_size) {
+				fb_reply("FAIL", "no resident image there");
+				return;
+			}
+			download_ramdisk_patch = at;
+			download_to_ramdisk = 2;
+			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem ramdisk")) {
 			/* "oem ramdisk": the next download is a root image for the resident area; "oem ramdisk none" drops it */
 			struct payload_info pi;
@@ -3790,9 +4250,23 @@ fb_command(char *cmd)
 				memcpy(dest + got, usb_rx_buf, (size_t)r);
 				got += (uint64_t)r;
 			}
+			if (got == total && dsu_patch_data != NULL && !to_ramdisk) {
+				efi_block_io *data = dsu_patch_data;
+
+				dsu_patch_data = NULL;
+				if (!dsu_write(data, dsu_patch_offset, dest, total)) {
+					fb_reply("FAIL", "patch not written (oem log)");
+					return;
+				}
+				if (resident_rd_size >= dsu_patch_offset + total) {
+					memcpy((uint8_t *)(win_base + RESIDENT_RD_OFFSET + dsu_patch_offset), dest, total);
+				}
+				fb_reply("OKAY", "");
+				return;
+			}
 			if (got == total) {
-				if (to_ramdisk) {
-					resident_rd_size = total;
+				if (to_ramdisk == 1) {
+					resident_rd_size = before + total;
 				}
 				fb_reply("OKAY", "");
 			} else {
