@@ -4708,7 +4708,7 @@ pcie_sequencer(void)
 	}
 	if (!tried) {
 		tried = true;
-		PE_parse_boot_argn("wifi_pcie_rsc", &phys, sizeof(phys));
+		PE_parse_boot_argn("wifi_pcie_rsc_phys", &phys, sizeof(phys));
 		pcie_rsc = ml_io_map(phys, PCIE_RSC_SIZE);
 		if (pcie_rsc == 0) {
 			printf("wifi: PCIe: the sequencer at %#x did not map: nothing is read or voted\n", phys);
@@ -4921,6 +4921,22 @@ pcie_show_power(void)
 	printf("wifi: PCIe: step 2b: the radio's seven supplies, as RPMh knows them\n");
 	if (pcie_cmd_db() == NULL) {
 		return;
+	}
+	/*
+	 * The sequencer's registers are behind a switch of their own (wifi_pcie_rsc=1). The first
+	 * inline run (12-11) stopped somewhere here -- the machine went off USB and never came back,
+	 * with no log to say where -- and the cmd-db part is plain memory, so it is what the next run
+	 * reads. rsc@17a00000 is a power-domain consumer in the device tree and nothing in this kernel
+	 * turns that domain on: if the read is what hangs, the slots are read from Android instead.
+	 */
+	{
+		uint32_t rsc_on = 0;
+
+		PE_parse_boot_argn("wifi_pcie_rsc", &rsc_on, sizeof(rsc_on));
+		if (rsc_on == 0) {
+			printf("wifi: PCIe: the sequencer's TCS slots are not read (wifi_pcie_rsc=1 reads them)\n");
+			return;
+		}
 	}
 	if (!pcie_sequencer()) {
 		return;
