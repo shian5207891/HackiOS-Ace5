@@ -1518,6 +1518,7 @@ ufs_survey(void)
 #define BLOCK_MAX_PARTS    160
 #define BLOCK_MAX_UNITS    16
 #define BLOCK_PART_UNIT    1u                          /* the entry is a whole logical unit, not a partition */
+#define BLOCK_PART_DSU     2u                          /* the DSU image: blocks mapped through its extents, read only */
 #define BLOCK_OP_READ      0u
 #define BLOCK_OP_WRITE     1u
 
@@ -1616,6 +1617,7 @@ static struct loader_block block_shared __attribute__((aligned(0x2000)));
 static void block_io2_probe(efi_handle h, efi_block_io *bio);
 static int block_probe_requested;       /* ufs_probe=1: block_io2_probe() at block_start() */
 static efi_block_io *block_bios[BLOCK_MAX_PARTS];
+static int block_dsu_part = -1;         /* the DSU image's entry; -1: none */
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
@@ -1906,6 +1908,195 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 	return 1;
 }
 
+/*
+ * The iOS system image as an Android DSU image: system_gsi's extents, from the lp_metadata
+ * Android wrote into /metadata.  The loader serves it as one more partition, "dsu" (read only),
+ * so the kernel sees an ordinary block device and needs to know nothing about extents.
+ */
+#define DSU_MAX_EXTENTS 4096
+#define LP_GEOMETRY_MAGIC 0x616c4467u
+#define LP_HEADER_MAGIC   0x414c5030u
+
+static struct {
+	uint64_t sector, count;         /* in userdata, 512-byte sectors */
+} dsu_extent[DSU_MAX_EXTENTS];
+static unsigned dsu_extents;
+static uint64_t dsu_bytes;
+
+static efi_block_io *
+partition_named(const char *want)
+{
+	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
+	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
+	efi_handle *handles;
+	uint64_t count;
+
+	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
+		return NULL;
+	}
+	for (uint64_t i = 0; i < count; i++) {
+		efi_partition_info *info;
+		efi_block_io *bio;
+		char name[40];
+		unsigned k = 0;
+
+		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2 ||
+		    EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
+			continue;
+		}
+		ufs_name(info, name, sizeof(name));
+		while (want[k] != 0 && name[k] == want[k]) {
+			k++;
+		}
+		if (want[k] == 0 && name[k] == 0) {
+			return bio;
+		}
+	}
+	return NULL;
+}
+
+/* The extents of system_gsi from one lp_metadata found at `at` in buffer `p` (geometry first); 0 = none. */
+static int
+dsu_parse(const uint8_t *p, uint64_t room, uint64_t userdata_sectors)
+{
+	const uint8_t *h = p + 4096;
+	uint32_t header_size, tables_size, po, pn, ps, eo, en, es;
+	const uint8_t *t;
+
+	if (room < 4096 + 256 || *(const uint32_t *)h != LP_HEADER_MAGIC) {
+		return 0;
+	}
+	header_size = *(const uint32_t *)(h + 8);
+	tables_size = *(const uint32_t *)(h + 44);
+	if (header_size < 128 || header_size > 256 || tables_size > room - 4096 - header_size) {
+		return 0;
+	}
+	t = h + header_size;
+	po = *(const uint32_t *)(h + 80), pn = *(const uint32_t *)(h + 84), ps = *(const uint32_t *)(h + 88);
+	eo = *(const uint32_t *)(h + 92), en = *(const uint32_t *)(h + 96), es = *(const uint32_t *)(h + 100);
+	if (ps < 52 || es < 24 || (uint64_t)po + (uint64_t)pn * ps > tables_size ||
+	    (uint64_t)eo + (uint64_t)en * es > tables_size) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < pn; i++) {
+		const uint8_t *e = t + po + (uint64_t)i * ps;
+		static const char want[] = "system_gsi";
+		uint32_t first, n;
+		uint64_t bytes = 0;
+		unsigned k = 0;
+
+		while (k < sizeof(want) && e[k] == (uint8_t)want[k]) {
+			k++;
+		}
+		if (k != sizeof(want)) {
+			continue;
+		}
+		first = *(const uint32_t *)(e + 40);
+		n = *(const uint32_t *)(e + 44);
+		if (n == 0 || n > DSU_MAX_EXTENTS || (uint64_t)first + n > en) {
+			return 0;
+		}
+		for (uint32_t x = 0; x < n; x++) {
+			const uint8_t *ex = t + eo + (uint64_t)(first + x) * es;
+			uint64_t count = *(const uint64_t *)ex, sector = *(const uint64_t *)(ex + 12);
+
+			if (*(const uint32_t *)(ex + 8) != 0 /* linear */ || sector + count > userdata_sectors) {
+				return 0;
+			}
+			dsu_extent[x].sector = sector;
+			dsu_extent[x].count = count;
+			bytes += count * 512;
+		}
+		dsu_extents = n;
+		dsu_bytes = bytes;
+		return 1;
+	}
+	return 0;
+}
+
+/* Find system_gsi's extents; 1 if there is exactly one plausible copy of the metadata. */
+static int
+dsu_find(efi_block_io **userdata_out)
+{
+	efi_block_io *meta = partition_named("metadata"), *data = partition_named("userdata");
+	uint64_t bs, meta_bytes, chunk = sizeof(ufs_buffer), found = 0;
+	uint64_t first_bytes = 0, first_extents = 0, first_sector = 0;
+
+	if (meta == NULL || data == NULL) {
+		print("dsu: no %s partition\n", meta == NULL ? "metadata" : "userdata");
+		return 0;
+	}
+	bs = meta->media->block_size;
+	meta_bytes = (meta->media->last_block + 1) * bs;
+	for (uint64_t at = 0; at < meta_bytes; at += chunk - 64 * 1024) {
+		uint64_t n = meta_bytes - at < chunk ? meta_bytes - at : chunk;
+
+		n -= n % bs;
+		if (EFI_ERROR(meta->read_blocks(meta, meta->media->media_id, at / bs, n, ufs_buffer))) {
+			print("dsu: metadata read failed at %x\n", at);
+			return 0;
+		}
+		for (uint64_t b = 0; b + 4096 <= n && (b < chunk - 64 * 1024 || at + n == meta_bytes); b += 4096) {
+			if (*(const uint32_t *)(ufs_buffer + b) != LP_GEOMETRY_MAGIC ||
+			    !dsu_parse(ufs_buffer + b, n - b,
+			    (data->media->last_block + 1) * data->media->block_size / 512)) {
+				continue;
+			}
+			print("dsu: lp_metadata at %x of metadata: system_gsi %d bytes in %d extents, the first at sector %x\n",
+			    at + b, dsu_bytes, (uint64_t)dsu_extents, dsu_extent[0].sector);
+			if (found++ == 0) {
+				first_bytes = dsu_bytes, first_extents = dsu_extents;
+				first_sector = dsu_extent[0].sector;
+			} else if (dsu_bytes != first_bytes || dsu_extents != first_extents ||
+			    dsu_extent[0].sector != first_sector) {
+				print("dsu: two different copies of the metadata: not choosing\n");
+				return 0;
+			}
+		}
+	}
+	if (found == 0) {
+		print("dsu: no lp_metadata with a system_gsi in the metadata partition\n");
+		return 0;
+	}
+	*userdata_out = data;
+	return 1;
+}
+
+/* `n` bytes of the DSU image from byte `offset` (both whole blocks), through its extents */
+static efi_status
+dsu_read(efi_block_io *data, uint64_t offset, uint64_t n, uint8_t *dest)
+{
+	uint64_t bs = data->media->block_size, image_at = 0;
+
+	if (offset + n > dsu_bytes || offset % bs || n % bs) {
+		return 0x8000000000000002ULL;   /* EFI_INVALID_PARAMETER */
+	}
+	for (unsigned x = 0; x < dsu_extents && n > 0; x++) {
+		uint64_t len = dsu_extent[x].count * 512;
+
+		while (n > 0 && offset < image_at + len) {
+			uint64_t at = dsu_extent[x].sector * 512 + (offset - image_at), piece = image_at + len - offset;
+			efi_status st;
+
+			if (piece > n) {
+				piece = n;
+			}
+			if (at % bs) {
+				return 0x8000000000000002ULL;
+			}
+			st = data->read_blocks(data, data->media->media_id, at / bs, piece, dest);
+			if (EFI_ERROR(st)) {
+				return st;
+			}
+			dest += piece;
+			offset += piece;
+			n -= piece;
+		}
+		image_at += len;
+	}
+	return n == 0 ? 0 : 0x8000000000000002ULL;
+}
+
 static void
 block_start(void)
 {
@@ -2000,6 +2191,31 @@ block_start(void)
 		bp->lun = units[u].lun;
 		bp->flags = BLOCK_PART_UNIT;
 		block_bios[block_shared.parts++] = units[u].bio;
+	}
+	/*
+	 * The iOS system image installed as an Android DSU image, as one more partition: "dsu",
+	 * its blocks those of the image, wherever on userdata its extents put them (block_poll).
+	 * Read only.
+	 */
+	{
+		efi_block_io *data;
+
+		block_dsu_part = -1;
+		if (block_shared.parts < BLOCK_MAX_PARTS && dsu_find(&data) && data->media->block_size == 4096) {
+			struct loader_block_part *bp = &block_shared.part[block_shared.parts];
+
+			memset(bp, 0, sizeof(*bp));
+			bp->name[0] = 'd', bp->name[1] = 's', bp->name[2] = 'u', bp->name[3] = 0;
+			bp->block_size = 4096;
+			bp->blocks = dsu_bytes / 4096;
+			bp->unit = 0xffff;
+			bp->lun = 0xff;
+			bp->flags = BLOCK_PART_DSU;
+			block_dsu_part = (int)block_shared.parts;
+			block_bios[block_shared.parts++] = data;
+			print("ufs: dsu: the DSU image as partition %d, %d blocks of 4096 in %d extents\n",
+			    (uint64_t)block_dsu_part, bp->blocks, (uint64_t)dsu_extents);
+		}
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
 	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
@@ -2151,6 +2367,15 @@ block_poll(void)
 			}
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
+		} else if ((int)part == block_dsu_part) {
+			if (op != BLOCK_OP_READ) {
+				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED: the image is read only here */
+				bytes = 0;
+			} else {
+				s = dsu_read(bio, lba * 4096, bytes, block_buffer);
+				flush_dcache((uint64_t)(uintptr_t)block_buffer,
+				    (uint64_t)(uintptr_t)block_buffer + bytes);
+			}
 		} else if (op == BLOCK_OP_WRITE) {
 			if (!HACKIOS_STORAGE_WRITES || block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
 				/* not darwin, or not past what the build writes from the computer: never */
